@@ -7,6 +7,16 @@
     /iPad|iPhone|iPod/.test(navigator.userAgent) ||
     (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
 
+  // On iOS, web media defaults to the "ambient" audio session and is muted by the Ring/Silent
+  // switch. Asking for the "playback" session (Safari 16.4+) makes audio behave like a music app.
+  // The audio session belongs to the top-level page, so it has to be set here, not in the iframe.
+  function enablePlaybackAudioSession() {
+    if (!IS_IOS) return;
+    try {
+      if (navigator.audioSession) navigator.audioSession.type = 'playback';
+    } catch {}
+  }
+
   /* ------------------------------ utils ------------------------------ */
 
   function esc(value) {
@@ -279,6 +289,7 @@
     $('landing').classList.add('hidden');
     $('landingError').textContent = '';
     $('app').classList.remove('hidden');
+    enablePlaybackAudioSession();
     ensurePlayer();
     onState(state);
     if (!wasInRoom) {
@@ -957,7 +968,12 @@
     gateTimer = null;
     gateVisible = true;
     $('gate').classList.toggle('ios', IS_IOS);
-    $('gateLabel').textContent = IS_IOS ? 'Tap ▶ in the video to start playback' : 'Tap to join playback';
+    if (IS_IOS) {
+      $('gateLabel').innerHTML =
+        'Tap ▶ in the video to start playback<span class="gate-hint">No sound? Turn off Silent mode and raise the volume.</span>';
+    } else {
+      $('gateLabel').textContent = 'Tap to join playback';
+    }
     $('gate').classList.remove('hidden');
     updateCover();
   }
@@ -1295,6 +1311,7 @@
   /* ------------------------------- init ------------------------------ */
 
   function init() {
+    enablePlaybackAudioSession();
     bindUi();
     applyVolumeUI();
 
