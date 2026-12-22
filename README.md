@@ -40,7 +40,7 @@ Core workflow:
 - **Shared queue** — auto-advance on end, click any row to jump, remove tracks, duration learned from the player and shown for everyone.
 - **Room-wide transport** — play, pause, seek (drag the progress bar), next, previous, plus `Space` to toggle play/pause.
 - **Tight sync** — clients estimate the server clock with ping round-trip halving, and correct drift (see [Architecture](#architecture)); measured around 0.0–0.1 s between two browsers in local testing.
-- **Auto-skip unplayable videos** — embedding-disabled or removed videos are dropped from the queue and playback moves on.
+- **Resilient playback** — transient YouTube player errors (such as the false "error 150" iPhones report) are retried before giving up; a removed/private video (error 100) or one that still fails after retries is dropped from the queue and playback moves on. Toasts include the YouTube error code.
 - **Handles autoplay blocking** — if a browser blocks audible autoplay, a "Tap to join playback" gate appears instead of silently going out of sync.
 - **Clean stage** — paused/loading/seeking states show artwork covers; YouTube's own paused/startup overlays and control bar are hidden.
 - **Reconnect and refresh** — the room code is kept in the URL (`?room=`), so reloading or a brief network drop rejoins automatically and re-syncs.
@@ -211,7 +211,7 @@ Key design decisions:
 - **State diffing on the client is minimal:** the same track does not reload when state updates; only a different `queue[index].id` triggers `loadVideoById`/`cueVideoById`.
 - **End-of-track and failures are client-reported and server-deduped.** When the last item ends, the room stops paused at position 0 (pressing play restarts that item). A `failed` report removes the bad item so a room cannot get stuck on an unembeddable video.
 - **Autoplay gate.** Browsers may block audible autoplay when a user joins without having interacted with the page (common on phones and fresh tabs). The sync loop keeps calling `playVideo()`; if the player is still not playing ~1.4–1.5 s after a load/resume, a gate overlay appears ("Tap to join playback"). The tap calls `playVideo()` inside a real user gesture and re-seeks to the target.
-- **iOS quirk.** On iPhone/iPad the YouTube iframe is created with its own controls visible and the gate is a non-blocking chip ("Tap ▶ in the video to start playback"), because iOS only reliably starts playback from a tap on the iframe itself. Once playing, the sync loop keeps it aligned.
+- **iOS flow.** WebKit blocks scripted playback, and attempting it makes the YouTube player emit false "error 150" events (previously this made the room skip the track). On iPhone/iPad the client therefore only *cues* the video, keeps the YouTube controls visible (`controls: 1`), and shows a non-blocking gate chip ("Tap ▶ in the video to start playback"). Error events that arrive before the user has touched the player are ignored; after the tap, the sync loop aligns the playing track like any other device (`seekTo` and `cueVideoById` work once the user has started playback). Each new track needs one tap on the player's ▶ on iOS.
 - **Stage cover instead of YouTube chrome.** YouTube's embed shows its own paused screen, title bar, "More videos" pill and logo even with `controls=0`, and re-shows them for several seconds after load/seek/resume. The client covers the iframe with a blurred-artwork overlay while loading, while paused ("Paused — click to resume"), and for 2.4–4.2 s after a load or seek; the video is revealed (`stage-cover off`, still click-blocking) only once the player is actually playing (`PLAYING` state and past the delay). The cover also blocks accidental interaction with the embedded player.
 - **Seek by progress bar** is pointer-driven (no `input[type=range]`), shows a live preview while dragging, and commits one `seek` message on release.
 - **Rooms are ephemeral and cheap:** a room is deleted 10 minutes after its last member disconnects. Reconnecting clients re-`join` the same code and receive the current state; if the room is gone they are returned to the landing page with an explanation.
@@ -254,7 +254,7 @@ Key design decisions:
 - Everyone shares transport control; there is no host-only mode.
 - YouTube search depends on scraping `youtube.com/results` (`ytInitialData`); if YouTube changes the page structure or blocks the server's IP, search fails gracefully with a "paste a link instead" message, while link pasting keeps working via oEmbed.
 - Videos that disallow embedding cannot be played; they are auto-skipped with a toast.
-- On iOS, playback start may require tapping the play button inside the video (the gate tells you to). iOS also shows YouTube's own control bar (needed for that tap), so the video area is less clean than on desktop.
+- On iOS, each track start needs one tap on the play button inside the video (the gate chip tells you to). iOS also shows YouTube's own control bar (needed for that tap), so the video area is less clean than on desktop.
 - Background tabs may not start a newly loaded video until you switch back to the tab; the client catches up immediately when the tab becomes visible.
 - Videos without a knowable duration (rare) cannot be scrubbed until the player reports one.
 - Audio volume/mute is per-device and not synced.

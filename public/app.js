@@ -115,6 +115,11 @@
   let loadedItem = null;
   let alignedFor = null;
   let failedSentFor = null;
+  let startedPlayingFor = null;
+  let playerTouchedFor = null;
+  let errorRetryFor = null;
+  let errorRetryCount = 0;
+  let errorRetryTimer = null;
   let revealReadyAt = 0;
   let gateVisible = false;
   let gateTimer = null;
@@ -290,7 +295,12 @@
     loadedItem = null;
     alignedFor = null;
     failedSentFor = null;
-    lastQueueCount = 0;
+    startedPlayingFor = null;
+    playerTouchedFor = null;
+    errorRetryFor = null;
+    errorRetryCount = 0;
+    clearTimeout(errorRetryTimer);
+    errorRetryTimer = null;
     hideGate();
     if (playerReady && player) {
       try {
@@ -647,6 +657,10 @@
           onStateChange: (e) => {
             if (!window.YT) return;
             if (e.data === YT.PlayerState.PLAYING) {
+              startedPlayingFor = loadedItem ? loadedItem.id : null;
+              if (IS_IOS) revealReadyAt = 0;
+              errorRetryFor = null;
+              errorRetryCount = 0;
               hideGate();
               alignOnPlay();
             } else if (e.data === YT.PlayerState.ENDED) {
@@ -655,7 +669,7 @@
               if (roomState && roomState.playing) scheduleGateCheck();
             }
           },
-          onError: () => onPlayerError(),
+          onError: (e) => onPlayerError(e),
         },
       });
     } catch {}
@@ -752,6 +766,8 @@
     if (!item) {
       if (loadedItem) {
         loadedItem = null;
+        startedPlayingFor = null;
+        playerTouchedFor = null;
         hideGate();
         try {
           player.stopVideo();
@@ -764,10 +780,18 @@
       loadedItem = { id: item.id, videoId: item.videoId };
       alignedFor = null;
       failedSentFor = null;
+      startedPlayingFor = null;
+      playerTouchedFor = null;
+      errorRetryFor = null;
+      errorRetryCount = 0;
+      clearTimeout(errorRetryTimer);
+      errorRetryTimer = null;
       revealReadyAt = Date.now() + (roomState.playing ? 4200 : 0);
       hideGate();
       try {
-        if (roomState.playing) player.loadVideoById({ videoId: item.videoId, startSeconds: target });
+        // WebKit (iOS) blocks scripted playback: cue there and let the user's tap on the
+        // player start it. Elsewhere, load and play immediately when the room is playing.
+        if (roomState.playing && !IS_IOS) player.loadVideoById({ videoId: item.videoId, startSeconds: target });
         else player.cueVideoById({ videoId: item.videoId, startSeconds: target });
       } catch {}
       if (roomState.playing) scheduleGateCheck();
@@ -796,17 +820,32 @@
         return;
       }
       if (st === -1 || st === 5) {
-        seekPlayer(target, 2200);
-        try {
-          player.playVideo();
-        } catch {}
-        scheduleGateCheck();
+        if (IS_IOS) {
+          // WebKit blocks scripted playback; the gate points the user at the player's play button.
+          scheduleGateCheck();
+        } else {
+          seekPlayer(target, 2200);
+          try {
+            player.playVideo();
+          } catch {}
+          scheduleGateCheck();
+        }
       } else if (st === 2) {
-        if (Math.abs(ct - target) > 1.5) seekPlayer(target, 2200);
-        try {
-          player.playVideo();
-        } catch {}
-        scheduleGateCheck();
+        if (IS_IOS) {
+          // Resume only if the user already started this track (WebKit allows that); otherwise gate.
+          if (startedPlayingFor === item.id) {
+            try {
+              player.playVideo();
+            } catch {}
+          }
+          scheduleGateCheck();
+        } else {
+          if (Math.abs(ct - target) > 1.5) seekPlayer(target, 2200);
+          try {
+            player.playVideo();
+          } catch {}
+          scheduleGateCheck();
+        }
       } else if (st === 1 && Math.abs(ct - target) > 0.8) {
         seekPlayer(target, 2400);
       }
@@ -838,35 +877,68 @@
     send({ type: 'ended', itemId: item.id });
   }
 
-  function onPlayerError() {
+  function onPlayerError(e) {
+    const code = e && typeof e.data === 'number' ? e.data : 0;
     const s = roomState;
     const item = currentItem();
-    if (!s || !item || !s.playing) return;
-    if (!loadedItem || loadedItem.id !== item.id) return;
+    if (!s || !item || !loadedItem || loadedItem.id !== item.id) return;
+
+    if (IS_IOS && startedPlayingFor !== item.id && playerTouchedFor !== item.id) {
+      // On iOS the player fires errors (often a false 150) when playback is attempted before
+      // the user has tapped the player. Never treat that as unembeddable: wait for the tap.
+      showGate();
+      return;
+    }
+    if (!s.playing) return;
     if (failedSentFor === item.id) return;
+
+    const retryLimit = IS_IOS ? 2 : 1;
+    if (errorRetryFor !== item.id) {
+      errorRetryFor = item.id;
+      errorRetryCount = 0;
+    }
+    // Error 100 = video is gone/private: no point retrying.
+    if (code !== 100 && errorRetryCount < retryLimit) {
+      errorRetryCount += 1;
+      showToast(`Playback hiccup (YouTube error ${code}) — retrying…`, 1800);
+      clearTimeout(errorRetryTimer);
+      errorRetryTimer = setTimeout(() => retryCurrent(item), 700);
+      return;
+    }
+
     failedSentFor = item.id;
-    showToast('That video can’t be embedded — skipping it.');
+    showToast(`Video can’t be embedded here (YouTube error ${code}) — skipping it.`, 3200);
     send({ type: 'failed', itemId: item.id });
   }
 
-  function scheduleGateCheck() {
-    if (IS_IOS) {
-      clearTimeout(gateTimer);
-      gateTimer = setTimeout(() => {
-        if (!roomState || !roomState.playing || !playerReady || !player) return;
-        let st;
-        try {
-          st = player.getPlayerState();
-        } catch {
-          return;
-        }
-        if (st === 1 || st === 3) hideGate();
-        else showGate();
-      }, 1500);
-      return;
+  function retryCurrent(item) {
+    errorRetryTimer = null;
+    if (!roomState || !playerReady || !player) return;
+    const cur = currentItem();
+    if (!cur || cur.id !== item.id) return;
+    alignedFor = null;
+    startedPlayingFor = null;
+    playerTouchedFor = null;
+    revealReadyAt = Date.now() + 4200;
+    try {
+      if (IS_IOS) {
+        player.cueVideoById({ videoId: item.videoId, startSeconds: roomState.playing ? targetPos() : 0 });
+      } else if (roomState.playing) {
+        player.loadVideoById({ videoId: item.videoId, startSeconds: targetPos() });
+      } else {
+        player.cueVideoById({ videoId: item.videoId, startSeconds: targetPos() });
+      }
+    } catch {}
+    if (roomState.playing) {
+      if (IS_IOS) showGate();
+      else scheduleGateCheck();
     }
-    clearTimeout(gateTimer);
+  }
+
+  function scheduleGateCheck(delay) {
+    if (gateVisible || gateTimer) return;
     gateTimer = setTimeout(() => {
+      gateTimer = null;
       if (!roomState || !roomState.playing || !playerReady || !player) return;
       let st;
       try {
@@ -874,16 +946,15 @@
       } catch {
         return;
       }
-      if (st === 1 || st === 3) {
-        hideGate();
-        return;
-      }
-      showGate();
-    }, 1400);
+      if (st === 1 || st === 3) hideGate();
+      else showGate();
+    }, delay || (IS_IOS ? 1500 : 1400));
   }
 
   function showGate() {
     if (!roomState || !roomState.playing || !currentItem()) return;
+    clearTimeout(gateTimer);
+    gateTimer = null;
     gateVisible = true;
     $('gate').classList.toggle('ios', IS_IOS);
     $('gateLabel').textContent = IS_IOS ? 'Tap ▶ in the video to start playback' : 'Tap to join playback';
@@ -892,6 +963,8 @@
   }
 
   function hideGate() {
+    clearTimeout(gateTimer);
+    gateTimer = null;
     if (!gateVisible && $('gate').classList.contains('hidden')) return;
     gateVisible = false;
     $('gate').classList.add('hidden');
@@ -1207,6 +1280,15 @@
 
     document.addEventListener('visibilitychange', () => {
       if (!document.hidden && inRoom) syncPlayer();
+    });
+
+    // A tap inside the cross-origin player moves focus to its iframe / blurs this window.
+    const markPlayerTouched = () => {
+      if (inRoom && roomState && roomState.playing && loadedItem) playerTouchedFor = loadedItem.id;
+    };
+    window.addEventListener('blur', markPlayerTouched);
+    document.addEventListener('focusin', (e) => {
+      if (e.target && e.target.id === 'ytplayer') markPlayerTouched();
     });
   }
 
