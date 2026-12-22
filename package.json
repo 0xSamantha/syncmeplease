@@ -1,0 +1,19 @@
+{
+  "name": "syncmeplease",
+  "version": "1.0.0",
+  "description": "Listen to YouTube together \u2014 join a room with a code and stay in sync across every device.",
+  "private": true,
+  "type": "module",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node --watch server.js",
+    "test": "node --test"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  }
+}
