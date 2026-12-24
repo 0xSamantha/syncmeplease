@@ -2,9 +2,15 @@ import http from 'node:http';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { Readable } from 'node:stream';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { randomBytes, randomInt } from 'node:crypto';
 import { WebSocketServer, WebSocket } from 'ws';
+
+const execFileAsync = promisify(execFile);
+const YTDLP = process.env.YTDLP_PATH || 'yt-dlp';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.join(__dirname, 'public');
@@ -17,6 +23,11 @@ const MAX_MEMBERS = 60;
 const CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const UA =
   'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36';
+
+const AUDIO_FORMAT = 'bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/bestaudio';
+const AUDIO_CACHE_DIR = path.join(__dirname, '.audio-cache');
+const AUDIO_CACHE_MAX_FILES = 40;
+const audioDownloads = new Map();
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -162,6 +173,172 @@ async function searchYouTube(query) {
   return out.slice(0, 24);
 }
 
+/* ------------------------------- audio ------------------------------- */
+
+// Audio-only playback: yt-dlp downloads the best m4a/audio stream into a local cache and
+// the server streams that file with HTTP Range support. Downloading through yt-dlp (rather
+// than handing clients a googlevideo URL) avoids IP-bound/expiring URLs and bot checks on
+// direct fetches, and gives every device — including iPhone — a plain same-origin media file.
+
+function ensureAudioCacheDir() {
+  fs.mkdirSync(AUDIO_CACHE_DIR, { recursive: true });
+}
+
+function audioTypeForExt(ext) {
+  if (ext === 'webm' || ext === 'opus') return 'audio/webm';
+  if (ext === 'mp3') return 'audio/mpeg';
+  return 'audio/mp4';
+}
+
+function findCachedAudio(videoId) {
+  for (const ext of ['m4a', 'mp4', 'webm', 'opus', 'mp3', 'aac']) {
+    const file = path.join(AUDIO_CACHE_DIR, `${videoId}.${ext}`);
+    try {
+      const st = fs.statSync(file);
+      if (st.size > 0) return { file, size: st.size, type: audioTypeForExt(ext) };
+    } catch {}
+  }
+  return null;
+}
+
+function pruneAudioCache() {
+  try {
+    const entries = fs
+      .readdirSync(AUDIO_CACHE_DIR)
+      .map((name) => {
+        const file = path.join(AUDIO_CACHE_DIR, name);
+        try {
+          const st = fs.statSync(file);
+          return { file, mtime: st.mtimeMs, partial: name.endsWith('.part') || name.endsWith('.ytdl') };
+        } catch {
+          return null;
+        }
+      })
+      .filter(Boolean);
+    const complete = entries.filter((e) => !e.partial).sort((x, y) => y.mtime - x.mtime);
+    complete.forEach((f, i) => {
+      if (i >= AUDIO_CACHE_MAX_FILES) {
+        try {
+          fs.unlinkSync(f.file);
+        } catch {}
+      }
+    });
+    for (const e of entries) {
+      if (e.partial && Date.now() - e.mtime > 60 * 60 * 1000) {
+        try {
+          fs.unlinkSync(e.file);
+        } catch {}
+      }
+    }
+  } catch {}
+}
+
+function ensureAudioFile(videoId) {
+  const cached = findCachedAudio(videoId);
+  if (cached) return Promise.resolve(cached);
+  if (audioDownloads.has(videoId)) return audioDownloads.get(videoId);
+  const task = (async () => {
+    ensureAudioCacheDir();
+    const outTemplate = path.join(AUDIO_CACHE_DIR, `${videoId}.%(ext)s`);
+    const { stdout } = await execFileAsync(
+      YTDLP,
+      [
+        '--no-warnings',
+        '--no-playlist',
+        '--no-progress',
+        '-f',
+        AUDIO_FORMAT,
+        '-o',
+        outTemplate,
+        '--print',
+        'after_move:filepath',
+        '--',
+        `https://www.youtube.com/watch?v=${videoId}`,
+      ],
+      { timeout: 180000, maxBuffer: 1024 * 1024 }
+    );
+    const printed = String(stdout)
+      .split('\n')
+      .map((l) => l.trim())
+      .filter(Boolean)
+      .pop();
+    let file = printed && printed.startsWith(AUDIO_CACHE_DIR) ? printed : '';
+    if (!file || !fs.existsSync(file)) {
+      const found = findCachedAudio(videoId);
+      if (found) return found;
+      throw new Error('yt-dlp did not produce an audio file');
+    }
+    const st = fs.statSync(file);
+    if (!st.size) throw new Error('empty audio file');
+    pruneAudioCache();
+    return { file, size: st.size, type: audioTypeForExt(path.extname(file).slice(1).toLowerCase()) };
+  })();
+  audioDownloads.set(videoId, task);
+  return task.finally(() => audioDownloads.delete(videoId));
+}
+
+function warmNextAudio(room) {
+  const next = room.queue[room.index + 1];
+  if (!next) return;
+  if (audioDownloads.has(next.videoId)) return;
+  if (findCachedAudio(next.videoId)) return;
+  ensureAudioFile(next.videoId).catch(() => {});
+}
+
+async function handleAudio(req, res, videoId) {
+  let info;
+  try {
+    info = await ensureAudioFile(videoId);
+  } catch {
+    if (!res.headersSent && !res.destroyed) json(res, 502, { error: 'Could not get audio for this video.' });
+    return;
+  }
+  const total = info.size;
+  const headers = {
+    'content-type': info.type,
+    'accept-ranges': 'bytes',
+    'cache-control': 'private, max-age=86400',
+  };
+  let start = 0;
+  let end = total - 1;
+  let status = 200;
+  const rangeHeader = req.headers.range;
+  if (rangeHeader) {
+    const m = /^bytes=(\d*)-(\d*)$/.exec(String(rangeHeader).trim());
+    if (m && (m[1] !== '' || m[2] !== '')) {
+      if (m[1] === '') {
+        const n = Number(m[2]);
+        start = Math.max(0, total - n);
+      } else {
+        start = Number(m[1]);
+        if (m[2] !== '') end = Math.min(total - 1, Number(m[2]));
+      }
+      if (!Number.isFinite(start) || start < 0 || start >= total) {
+        res.writeHead(416, { 'content-range': `bytes */${total}` });
+        return res.end();
+      }
+      if (!Number.isFinite(end) || end >= total) end = total - 1;
+      status = 206;
+      headers['content-range'] = `bytes ${start}-${end}/${total}`;
+    }
+  }
+  headers['content-length'] = String(end - start + 1);
+  res.writeHead(status, headers);
+  if (req.method === 'HEAD') return res.end();
+  const stream = fs.createReadStream(info.file, { start, end });
+  stream.on('error', () => {
+    try {
+      res.destroy();
+    } catch {}
+  });
+  res.on('close', () => {
+    try {
+      stream.destroy();
+    } catch {}
+  });
+  stream.pipe(res);
+}
+
 /* ------------------------------- rooms ------------------------------- */
 
 const rooms = new Map();
@@ -221,6 +398,7 @@ function stateFor(room) {
 
 function broadcast(room) {
   if (!rooms.has(room.code)) return;
+  warmNextAudio(room);
   const msg = JSON.stringify({ type: 'state', state: stateFor(room) });
   for (const c of room.clients) {
     if (c.readyState === WebSocket.OPEN) c.send(msg);
@@ -454,6 +632,11 @@ const server = http.createServer(async (req, res) => {
       }
     }
 
+    const audioMatch = u.pathname.match(/^\/api\/audio\/([A-Za-z0-9_-]{11})$/);
+    if (audioMatch && (req.method === 'GET' || req.method === 'HEAD')) {
+      return handleAudio(req, res, audioMatch[1]);
+    }
+
     if (u.pathname === '/api/resolve') {
       const input = (u.searchParams.get('input') || '').slice(0, 500);
       const result = await resolveVideo(input);
@@ -546,6 +729,9 @@ heartbeat.unref?.();
 server.listen(PORT, HOST, () => {
   console.log(`\n  SyncMePlease is running`);
   console.log(`  Local:   http://localhost:${PORT}`);
+  execFileAsync(YTDLP, ['--version'], { timeout: 8000 })
+    .then(({ stdout }) => console.log(`  yt-dlp:  ${String(stdout).trim()}`))
+    .catch(() => console.log('  yt-dlp:  NOT FOUND — install it (e.g. `brew install yt-dlp`) or set YTDLP_PATH'));
   for (const list of Object.values(os.networkInterfaces())) {
     for (const net of list || []) {
       if (net.family === 'IPv4' && !net.internal) {

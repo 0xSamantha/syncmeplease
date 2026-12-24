@@ -119,20 +119,15 @@
   let reconnectTimer = null;
   let reconnectAttempts = 0;
 
-  let player = null;
-  let playerReady = false;
-  let playerLoadFailed = false;
+  let audio = null;
   let loadedItem = null;
-  let alignedFor = null;
+  let needInitialSeek = false;
+  let playBlocked = false;
+  let playAttemptAt = 0;
   let failedSentFor = null;
-  let startedPlayingFor = null;
-  let playerTouchedFor = null;
   let errorRetryFor = null;
   let errorRetryCount = 0;
   let errorRetryTimer = null;
-  let revealReadyAt = 0;
-  let gateVisible = false;
-  let gateTimer = null;
   let dragging = false;
   let dragFrac = 0;
 
@@ -290,7 +285,7 @@
     $('landingError').textContent = '';
     $('app').classList.remove('hidden');
     enablePlaybackAudioSession();
-    ensurePlayer();
+    ensureAudio();
     onState(state);
     if (!wasInRoom) {
       showToast(`Room ${roomCode} — share the code to invite friends`, 3200);
@@ -304,20 +299,21 @@
     roomState = null;
     roomCode = '';
     loadedItem = null;
-    alignedFor = null;
+    needInitialSeek = false;
+    playBlocked = false;
     failedSentFor = null;
-    startedPlayingFor = null;
-    playerTouchedFor = null;
     errorRetryFor = null;
     errorRetryCount = 0;
     clearTimeout(errorRetryTimer);
     errorRetryTimer = null;
-    hideGate();
-    if (playerReady && player) {
+    if (audio) {
       try {
-        player.stopVideo();
+        audio.pause();
+        audio.removeAttribute('src');
+        audio.load();
       } catch {}
     }
+    updateMediaSession(null);
     $('app').classList.add('hidden');
     $('landing').classList.remove('hidden');
     $('codeInput').value = '';
@@ -331,17 +327,10 @@
   /* ---------------------------- rendering ---------------------------- */
 
   function onState(state) {
-    const prev = roomState;
-    const prevItem = prev && prev.index >= 0 ? prev.queue[prev.index] : null;
-    const nextItem = state.index >= 0 ? state.queue[state.index] : null;
-    if (prev && prevItem && nextItem && prevItem.id === nextItem.id && !prev.playing && state.playing) {
-      revealReadyAt = Date.now() + 2600;
-    }
     roomState = state;
     addedVids = new Set(state.queue.map((it) => it.videoId));
     render();
     syncPlayer();
-    updateCover();
   }
 
   function currentItem() {
@@ -448,7 +437,6 @@
     const backdrop = $('backdrop');
     if (!item) {
       empty.classList.remove('hidden');
-      $('playerError').classList.add('hidden');
       $('nowTitle').textContent = 'Nothing playing';
       $('nowSub').textContent = 'Add a track to start the room';
       $('nowNext').innerHTML = '';
@@ -460,7 +448,6 @@
       return;
     }
     empty.classList.add('hidden');
-    $('playerError').classList.toggle('hidden', !playerLoadFailed);
     const next = s.queue[s.index + 1] || null;
     const addedBy = item.addedBy ? `<span class="dot">·</span>added by <b>${esc(item.addedBy)}</b>` : '';
     $('nowTitle').textContent = item.title;
@@ -615,7 +602,7 @@
     showToast(`Added “${truncate(video.title || 'track', 44)}”`);
   }
 
-  /* --------------------------- yt player ----------------------------- */
+  /* --------------------------- audio player -------------------------- */
 
   function nowServer() {
     return Date.now() + clockOffset;
@@ -631,254 +618,156 @@
     return Math.max(0, p);
   }
 
-  function ensurePlayer() {
-    if (player) return;
-    if (window.YT && window.YT.Player) {
-      playerLoadFailed = false;
-      createPlayer();
+  function ensureAudio() {
+    if (audio) return audio;
+    audio = $('audio');
+    if (!audio) return null;
+    audio.addEventListener('loadedmetadata', () => {
+      const item = loadedItem;
+      if (!item) return;
+      const cur = currentItem();
+      if (!cur || cur.id !== item.id) return;
+      if (needInitialSeek) {
+        needInitialSeek = false;
+        seekAudio(targetPos());
+      }
+      reportDuration();
+      if (roomState && roomState.playing) tryPlay();
+      updateCover();
+    });
+    audio.addEventListener('playing', () => {
+      playBlocked = false;
+      errorRetryFor = null;
+      errorRetryCount = 0;
+      updateCover();
+    });
+    audio.addEventListener('play', () => {
+      playBlocked = false;
+      updateCover();
+    });
+    audio.addEventListener('pause', () => updateCover());
+    audio.addEventListener('ended', () => handleEnded());
+    audio.addEventListener('error', () => onAudioError());
+    applyVolumeToAudio();
+    return audio;
+  }
+
+  function reportDuration() {
+    const s = roomState;
+    const item = currentItem();
+    if (!s || !item || item.duration || !audio) return;
+    const d = audio.duration;
+    if (Number.isFinite(d) && d > 0) send({ type: 'duration', itemId: item.id, duration: Math.round(d) });
+  }
+
+  function tryPlay() {
+    if (!audio || !roomState || !roomState.playing) return;
+    if (!audio.paused || audio.ended) return;
+    const now = Date.now();
+    if (now - playAttemptAt < 1200) return;
+    playAttemptAt = now;
+    let p;
+    try {
+      p = audio.play();
+    } catch {
+      return;
+    }
+    if (p && typeof p.catch === 'function') {
+      p.catch((err) => {
+        if (!err || err.name !== 'AbortError') {
+          // NotAllowedError (needs a tap) or a transient load error
+          playBlocked = true;
+          updateCover();
+        }
+      });
     }
   }
 
-  function createPlayer() {
-    if (player || !window.YT || !window.YT.Player) return;
+  function seekAudio(target) {
+    if (!audio) return;
+    const dur = Number.isFinite(audio.duration) ? audio.duration : 0;
+    const t = Math.max(0, dur > 0 ? Math.min(target, dur - 0.15) : target);
     try {
-      player = new YT.Player('ytplayer', {
-        width: '100%',
-        height: '100%',
-        playerVars: {
-          controls: IS_IOS ? 1 : 0,
-          disablekb: 1,
-          modestbranding: 1,
-          rel: 0,
-          playsinline: 1,
-          iv_load_policy: 3,
-          fs: 0,
-          enablejsapi: 1,
-          origin: location.origin,
-        },
-        events: {
-          onReady: () => {
-            playerReady = true;
-            playerLoadFailed = false;
-            $('playerError').classList.add('hidden');
-            applyVolumeToPlayer();
-            syncPlayer();
-            updateCover();
-          },
-          onStateChange: (e) => {
-            if (!window.YT) return;
-            if (e.data === YT.PlayerState.PLAYING) {
-              startedPlayingFor = loadedItem ? loadedItem.id : null;
-              if (IS_IOS) revealReadyAt = 0;
-              errorRetryFor = null;
-              errorRetryCount = 0;
-              hideGate();
-              alignOnPlay();
-            } else if (e.data === YT.PlayerState.ENDED) {
-              handleEnded();
-            } else if (e.data === YT.PlayerState.PAUSED) {
-              if (roomState && roomState.playing) scheduleGateCheck();
-            }
-          },
-          onError: (e) => onPlayerError(e),
-        },
-      });
+      audio.currentTime = t;
     } catch {}
   }
 
-  window.onYouTubeIframeAPIReady = () => {
-    if (inRoom) ensurePlayer();
-  };
-
-  function seekPlayer(target, coverMs) {
-    try {
-      player.seekTo(target, true);
-    } catch {
-      return;
-    }
-    if (coverMs) revealReadyAt = Math.max(revealReadyAt, Date.now() + coverMs);
-  }
-
-  function setCover(item, mode) {
-    const cover = $('stageCover');
-    if (cover.getAttribute('data-mode') !== mode) cover.setAttribute('data-mode', mode);
-    const art = $('coverArt');
-    if (art.getAttribute('src') !== item.thumb) art.src = item.thumb;
-    const label = mode === 'paused' ? 'Paused — click to resume' : 'Tuning in…';
-    if ($('coverTuningLabel').textContent !== label) $('coverTuningLabel').textContent = label;
-  }
-
-  function updateCover() {
-    const cover = $('stageCover');
-    const s = roomState;
-    const item = currentItem();
-    if (!s || !item) {
-      cover.classList.add('hidden');
-      cover.classList.remove('off');
-      return;
-    }
-    cover.classList.remove('hidden');
-    if (playerLoadFailed && !playerReady) {
-      cover.classList.add('hidden');
-      return;
-    }
-    if (!s.playing) {
-      setCover(item, 'paused');
-      cover.classList.remove('off');
-      return;
-    }
-    if (IS_IOS && gateVisible) {
-      cover.classList.add('hidden');
-      cover.classList.remove('off');
-      return;
-    }
-    let st = -1;
-    if (playerReady && player) {
-      try {
-        st = player.getPlayerState();
-      } catch {}
-    }
-    if (playerReady && st === 1 && Date.now() >= revealReadyAt) {
-      cover.classList.add('off');
-      return;
-    }
-    setCover(item, 'tuning');
-    cover.classList.remove('off');
-  }
-
-  function alignOnPlay() {
-    if (!roomState || !roomState.playing || !playerReady || !player) return;
-    const item = currentItem();
-    if (!item || !loadedItem || loadedItem.id !== item.id) return;
-    if (alignedFor === item.id) return;
-    alignedFor = item.id;
-    let ct;
-    try {
-      ct = player.getCurrentTime();
-    } catch {
-      return;
-    }
-    const target = targetPos();
-    if (Math.abs(ct - target) > 0.3) {
-      seekPlayer(target, 2800);
-    }
-  }
-
   function syncPlayer() {
-    if (!roomState) return;
+    ensureAudio();
+    if (!audio || !roomState) return;
     const item = currentItem();
-    if (!playerReady || !player) {
-      if (playerLoadFailed && item) {
-        $('playerError').classList.remove('hidden');
-        $('screenEmpty').classList.add('hidden');
-      }
-      return;
-    }
     if (!item) {
       if (loadedItem) {
         loadedItem = null;
-        startedPlayingFor = null;
-        playerTouchedFor = null;
-        hideGate();
+        needInitialSeek = false;
+        playBlocked = false;
+        clearTimeout(errorRetryTimer);
+        errorRetryTimer = null;
         try {
-          player.stopVideo();
+          audio.pause();
+          audio.removeAttribute('src');
+          audio.load();
         } catch {}
+        updateMediaSession(null);
       }
+      updateCover();
       return;
     }
-    const target = targetPos();
     if (!loadedItem || loadedItem.id !== item.id) {
       loadedItem = { id: item.id, videoId: item.videoId };
-      alignedFor = null;
+      needInitialSeek = true;
+      playBlocked = false;
       failedSentFor = null;
-      startedPlayingFor = null;
-      playerTouchedFor = null;
       errorRetryFor = null;
       errorRetryCount = 0;
       clearTimeout(errorRetryTimer);
       errorRetryTimer = null;
-      revealReadyAt = Date.now() + (roomState.playing ? 4200 : 0);
-      hideGate();
+      playAttemptAt = 0;
       try {
-        // WebKit (iOS) blocks scripted playback: cue there and let the user's tap on the
-        // player start it. Elsewhere, load and play immediately when the room is playing.
-        if (roomState.playing && !IS_IOS) player.loadVideoById({ videoId: item.videoId, startSeconds: target });
-        else player.cueVideoById({ videoId: item.videoId, startSeconds: target });
+        audio.pause();
+        audio.src = '/api/audio/' + encodeURIComponent(item.videoId);
+        audio.load();
       } catch {}
-      if (roomState.playing) scheduleGateCheck();
+      updateMediaSession(item);
+      if (roomState.playing) tryPlay();
+      updateCover();
       return;
     }
-    enforce();
+    enforceAudio();
+    updateCover();
   }
 
-  function enforce() {
-    if (!playerReady || !player || !roomState) return;
+  function enforceAudio() {
+    if (!audio || !roomState) return;
     const s = roomState;
     const item = currentItem();
     if (!item || !loadedItem || loadedItem.id !== item.id) return;
-    let st;
-    let ct;
-    try {
-      st = player.getPlayerState();
-      ct = player.getCurrentTime();
-    } catch {
-      return;
-    }
+    const ready = audio.readyState >= 1;
     const target = targetPos();
+    if (ready && needInitialSeek) {
+      needInitialSeek = false;
+      seekAudio(target);
+    }
     if (s.playing) {
-      if (st === 0) {
+      if (audio.ended) {
         handleEnded();
         return;
       }
-      if (st === -1 || st === 5) {
-        if (IS_IOS) {
-          // WebKit blocks scripted playback; the gate points the user at the player's play button.
-          scheduleGateCheck();
-        } else {
-          seekPlayer(target, 2200);
-          try {
-            player.playVideo();
-          } catch {}
-          scheduleGateCheck();
-        }
-      } else if (st === 2) {
-        if (IS_IOS) {
-          // Resume only if the user already started this track (WebKit allows that); otherwise gate.
-          if (startedPlayingFor === item.id) {
-            try {
-              player.playVideo();
-            } catch {}
-          }
-          scheduleGateCheck();
-        } else {
-          if (Math.abs(ct - target) > 1.5) seekPlayer(target, 2200);
-          try {
-            player.playVideo();
-          } catch {}
-          scheduleGateCheck();
-        }
-      } else if (st === 1 && Math.abs(ct - target) > 0.8) {
-        seekPlayer(target, 2400);
+      if (audio.paused) {
+        if (ready) tryPlay();
+      } else if (ready && Math.abs(audio.currentTime - target) > 0.8) {
+        seekAudio(target);
       }
+      reportDuration();
     } else {
-      if (st === 1) {
+      if (!audio.paused) {
         try {
-          player.pauseVideo();
+          audio.pause();
         } catch {}
       }
-      if ((st === 1 || st === 2 || st === 5 || st === 0 || st === -1) && Math.abs(ct - target) > 0.5) {
-        try {
-          player.seekTo(target, true);
-        } catch {}
-      }
-      if (st !== 1) hideGate();
+      if (ready && Math.abs(audio.currentTime - target) > 0.5) seekAudio(target);
     }
-    if (!item.duration) {
-      try {
-        const d = player.getDuration();
-        if (d > 0 && Number.isFinite(d)) send({ type: 'duration', itemId: item.id, duration: Math.round(d) });
-      } catch {}
-    }
+    updateCover();
   }
 
   function handleEnded() {
@@ -888,115 +777,130 @@
     send({ type: 'ended', itemId: item.id });
   }
 
-  function onPlayerError(e) {
-    const code = e && typeof e.data === 'number' ? e.data : 0;
+  function onAudioError() {
     const s = roomState;
     const item = currentItem();
     if (!s || !item || !loadedItem || loadedItem.id !== item.id) return;
-
-    if (IS_IOS && startedPlayingFor !== item.id && playerTouchedFor !== item.id) {
-      // On iOS the player fires errors (often a false 150) when playback is attempted before
-      // the user has tapped the player. Never treat that as unembeddable: wait for the tap.
-      showGate();
-      return;
-    }
-    if (!s.playing) return;
     if (failedSentFor === item.id) return;
-
-    const retryLimit = IS_IOS ? 2 : 1;
     if (errorRetryFor !== item.id) {
       errorRetryFor = item.id;
       errorRetryCount = 0;
     }
-    // Error 100 = video is gone/private: no point retrying.
-    if (code !== 100 && errorRetryCount < retryLimit) {
+    if (errorRetryCount < 1) {
       errorRetryCount += 1;
-      showToast(`Playback hiccup (YouTube error ${code}) — retrying…`, 1800);
+      showToast('Audio hiccup — retrying…', 1600);
       clearTimeout(errorRetryTimer);
-      errorRetryTimer = setTimeout(() => retryCurrent(item), 700);
+      errorRetryTimer = setTimeout(() => retryCurrent(item), 800);
       return;
     }
-
     failedSentFor = item.id;
-    showToast(`Video can’t be embedded here (YouTube error ${code}) — skipping it.`, 3200);
+    showToast('Couldn’t play audio for this video — skipping it.', 3200);
     send({ type: 'failed', itemId: item.id });
   }
 
   function retryCurrent(item) {
     errorRetryTimer = null;
-    if (!roomState || !playerReady || !player) return;
+    if (!audio || !roomState) return;
     const cur = currentItem();
     if (!cur || cur.id !== item.id) return;
-    alignedFor = null;
-    startedPlayingFor = null;
-    playerTouchedFor = null;
-    revealReadyAt = Date.now() + 4200;
+    needInitialSeek = true;
+    playBlocked = false;
+    playAttemptAt = 0;
     try {
-      if (IS_IOS) {
-        player.cueVideoById({ videoId: item.videoId, startSeconds: roomState.playing ? targetPos() : 0 });
-      } else if (roomState.playing) {
-        player.loadVideoById({ videoId: item.videoId, startSeconds: targetPos() });
-      } else {
-        player.cueVideoById({ videoId: item.videoId, startSeconds: targetPos() });
-      }
+      audio.pause();
+      audio.src = '/api/audio/' + encodeURIComponent(item.videoId) + '?retry=' + Date.now();
+      audio.load();
     } catch {}
-    if (roomState.playing) {
-      if (IS_IOS) showGate();
-      else scheduleGateCheck();
-    }
+    if (roomState.playing) tryPlay();
+    updateCover();
   }
 
-  function scheduleGateCheck(delay) {
-    if (gateVisible || gateTimer) return;
-    gateTimer = setTimeout(() => {
-      gateTimer = null;
-      if (!roomState || !roomState.playing || !playerReady || !player) return;
-      let st;
-      try {
-        st = player.getPlayerState();
-      } catch {
+  function setCover(item, mode) {
+    const cover = $('stageCover');
+    if (cover.getAttribute('data-mode') !== mode) cover.setAttribute('data-mode', mode);
+    const bg = `https://i.ytimg.com/vi/${item.videoId}/hqdefault.jpg`;
+    const art = $('coverArt');
+    if (art.getAttribute('src') !== bg) art.src = bg;
+    const card = $('coverArtCard');
+    if (card.getAttribute('src') !== bg) card.src = bg;
+  }
+
+  function updateCover() {
+    const cover = $('stageCover');
+    const s = roomState;
+    const item = currentItem();
+    if (!s || !item) {
+      cover.classList.add('hidden');
+      return;
+    }
+    let mode;
+    if (!s.playing) mode = 'paused';
+    else if (playBlocked) mode = 'blocked';
+    else if (audio && !audio.paused && !audio.ended && audio.readyState >= 2) mode = 'playing';
+    else mode = 'tuning';
+    setCover(item, mode);
+    cover.classList.remove('hidden');
+    updateMediaSessionState(s.playing);
+  }
+
+  function resumeFromGesture() {
+    ensureAudio();
+    if (!audio || !roomState) return;
+    const s = roomState;
+    const item = currentItem();
+    if (!item || !s.playing) return;
+    if (needInitialSeek && audio.readyState < 1) return;
+    playAttemptAt = 0;
+    const target = targetPos();
+    if (audio.readyState >= 1 && Math.abs(audio.currentTime - target) > 0.75) seekAudio(target);
+    playBlocked = false;
+    let p;
+    try {
+      p = audio.play();
+    } catch {}
+    if (p && typeof p.catch === 'function') {
+      p.catch((err) => {
+        if (!err || err.name !== 'AbortError') {
+          playBlocked = true;
+          updateCover();
+        }
+      });
+    }
+    updateCover();
+  }
+
+  function updateMediaSession(item) {
+    if (!('mediaSession' in navigator)) return;
+    try {
+      if (!item) {
+        navigator.mediaSession.metadata = null;
+        navigator.mediaSession.playbackState = 'none';
         return;
       }
-      if (st === 1 || st === 3) hideGate();
-      else showGate();
-    }, delay || (IS_IOS ? 1500 : 1400));
-  }
-
-  function showGate() {
-    if (!roomState || !roomState.playing || !currentItem()) return;
-    clearTimeout(gateTimer);
-    gateTimer = null;
-    gateVisible = true;
-    $('gate').classList.toggle('ios', IS_IOS);
-    if (IS_IOS) {
-      $('gateLabel').innerHTML =
-        'Tap ▶ in the video to start playback<span class="gate-hint">No sound? Turn off Silent mode and raise the volume.</span>';
-    } else {
-      $('gateLabel').textContent = 'Tap to join playback';
-    }
-    $('gate').classList.remove('hidden');
-    updateCover();
-  }
-
-  function hideGate() {
-    clearTimeout(gateTimer);
-    gateTimer = null;
-    if (!gateVisible && $('gate').classList.contains('hidden')) return;
-    gateVisible = false;
-    $('gate').classList.add('hidden');
-    updateCover();
-  }
-
-  function retryFromGesture() {
-    if (!playerReady || !player || !roomState || !roomState.playing) return;
-    const target = targetPos();
-    revealReadyAt = Math.max(revealReadyAt, Date.now() + 2400);
-    try {
-      player.playVideo();
-      const ct = player.getCurrentTime();
-      if (!(ct > 0) || Math.abs(ct - target) > 0.75) player.seekTo(target, true);
+      if (window.MediaMetadata) {
+        navigator.mediaSession.metadata = new MediaMetadata({
+          title: item.title || 'Track',
+          artist: item.author || 'YouTube',
+          artwork: [
+            { src: `https://i.ytimg.com/vi/${item.videoId}/hqdefault.jpg`, sizes: '480x360', type: 'image/jpeg' },
+          ],
+        });
+      }
+      navigator.mediaSession.setActionHandler('play', () => send({ type: 'play' }));
+      navigator.mediaSession.setActionHandler('pause', () => send({ type: 'pause' }));
+      navigator.mediaSession.setActionHandler('nexttrack', () => send({ type: 'next' }));
+      navigator.mediaSession.setActionHandler('previoustrack', () => send({ type: 'prev' }));
+      navigator.mediaSession.setActionHandler('seekto', (d) => {
+        if (d && Number.isFinite(d.seekTime)) send({ type: 'seek', position: d.seekTime });
+      });
     } catch {}
-    scheduleGateCheck();
+  }
+
+  function updateMediaSessionState(playing) {
+    if (!('mediaSession' in navigator)) return;
+    try {
+      navigator.mediaSession.playbackState = playing ? 'playing' : 'paused';
+    } catch {}
   }
 
   /* ---------------------------- progress ----------------------------- */
@@ -1022,11 +926,9 @@
     const dur = item.duration || 0;
     if (dragging) return;
     let pos = targetPos();
-    if (playerReady && player && loadedItem && loadedItem.id === item.id) {
+    if (audio && loadedItem && loadedItem.id === item.id) {
       try {
-        const st = player.getPlayerState();
-        const ct = player.getCurrentTime();
-        if ((st === 1 || st === 2) && ct > 0) pos = ct;
+        if (audio.readyState >= 1 && Number.isFinite(audio.currentTime) && audio.currentTime > 0) pos = audio.currentTime;
       } catch {}
     }
     if (dur > 0) pos = Math.min(pos, dur);
@@ -1049,12 +951,11 @@
     $('muteBtn').classList.toggle('muted', muted || volume === 0);
   }
 
-  function applyVolumeToPlayer() {
-    if (!playerReady || !player) return;
+  function applyVolumeToAudio() {
+    if (!audio) return;
     try {
-      player.setVolume(volume);
-      if (muted || volume === 0) player.mute();
-      else player.unMute();
+      audio.volume = Math.max(0, Math.min(1, volume / 100));
+      audio.muted = muted || volume === 0;
     } catch {}
   }
 
@@ -1255,13 +1156,24 @@
     progressEl.addEventListener('pointerup', (e) => endDrag(e, true));
     progressEl.addEventListener('pointercancel', (e) => endDrag(e, false));
 
-    $('gate').addEventListener('click', (e) => {
-      e.stopPropagation();
-      retryFromGesture();
-    });
-
     $('stageCover').addEventListener('click', () => {
-      if ($('stageCover').getAttribute('data-mode') === 'paused') togglePlay();
+      const mode = $('stageCover').getAttribute('data-mode');
+      if (!roomState) return;
+      if (mode === 'paused') {
+        if (!currentItem()) return;
+        // Start the audio inside the tap itself so iOS treats it as user-initiated,
+        // then let the server broadcast confirm the room-wide play.
+        if (audio && audio.readyState >= 1) {
+          seekAudio(targetPos());
+          try {
+            const p = audio.play();
+            if (p && typeof p.catch === 'function') p.catch(() => {});
+          } catch {}
+        }
+        send({ type: 'play' });
+      } else if (mode === 'blocked' || mode === 'tuning') {
+        if (roomState.playing) resumeFromGesture();
+      }
     });
 
     $('volSlider').addEventListener('input', () => {
@@ -1272,7 +1184,7 @@
         writeStore('muted', '0');
       }
       applyVolumeUI();
-      applyVolumeToPlayer();
+      applyVolumeToAudio();
     });
     $('muteBtn').addEventListener('click', () => {
       if (volume === 0) {
@@ -1282,7 +1194,7 @@
       muted = !muted;
       writeStore('muted', muted ? '1' : '0');
       applyVolumeUI();
-      applyVolumeToPlayer();
+      applyVolumeToAudio();
     });
 
     document.addEventListener('keydown', (e) => {
@@ -1297,21 +1209,13 @@
     document.addEventListener('visibilitychange', () => {
       if (!document.hidden && inRoom) syncPlayer();
     });
-
-    // A tap inside the cross-origin player moves focus to its iframe / blurs this window.
-    const markPlayerTouched = () => {
-      if (inRoom && roomState && roomState.playing && loadedItem) playerTouchedFor = loadedItem.id;
-    };
-    window.addEventListener('blur', markPlayerTouched);
-    document.addEventListener('focusin', (e) => {
-      if (e.target && e.target.id === 'ytplayer') markPlayerTouched();
-    });
   }
 
   /* ------------------------------- init ------------------------------ */
 
   function init() {
     enablePlaybackAudioSession();
+    ensureAudio();
     bindUi();
     applyVolumeUI();
 
@@ -1325,20 +1229,7 @@
     if (roomParam && saved) pendingJoin = { code: roomParam, name: saved };
 
     setInterval(tickProgress, 250);
-    setInterval(enforce, 1000);
-
-    setTimeout(() => {
-      if (!playerReady && inRoom && !(window.YT && window.YT.Player)) {
-        playerLoadFailed = true;
-        if (currentItem() && roomState) {
-          $('screenEmpty').classList.add('hidden');
-          $('playerError').classList.remove('hidden');
-          updateCover();
-        }
-      }
-    }, 10000);
-
-    if (inRoom) ensurePlayer();
+    setInterval(enforceAudio, 1000);
   }
 
   init();
